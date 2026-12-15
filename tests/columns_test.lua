@@ -653,6 +653,58 @@ msg("focus l"); check(active == "s2", "focus l comes back to s2 (the column's la
 msg("focus l"); check(active == "s1", "and focus l again reaches s1")
 close("s3"); close("s2"); close("s1")
 
+print("resize: windows inside a column, and the column itself")
+-- (frames are still on, so a multi-window column's inner box is 984x484 at 8,8)
+local function focus(id) active = id; fire("window.active", windows[id]); run_timers() end
+open("r1"); msg("colresize 1.0"); msg("lock"); open("r2")      -- r1 | r2 side by side
+focus("r1")
+check(near(placed["r1"].w, 492) and near(placed["r2"].w, 492), "r1 and r2 start at half each")
+msg("resize 0.1 0")
+check(near(placed["r1"].w, 592) and near(placed["r2"].w, 392) and near(placed["r2"].x, 8 + 592),
+      string.format("dwindle: resize 0.1 0 on the left window moves the split 100px right (%.1f | %.1f)", placed["r1"].w, placed["r2"].w))
+local h = placed["r2"].h
+focus("r2"); msg("resize 0 0.1")
+check(near(placed["r2"].h, h) and near(placed["r1"].w, 592), "with no split above or below, resize 0 0.1 changes nothing")
+open("r3")                                                    -- r2 is taller than wide: r2 over r3
+check(near(placed["r3"].x, placed["r2"].x) and placed["r3"].y > placed["r2"].y, "r3 splits r2 vertically")
+focus("r3"); msg("resize 0 -0.1")
+check(near(placed["r3"].h, 242 - 50) and near(placed["r2"].h, 242 + 50) and near(placed["r1"].w, 592),
+      string.format("dwindle: the nearest split of that direction moves, the others stay (r2 %.1f, r3 %.1f)", placed["r2"].h, placed["r3"].h))
+msg("resize 0.1 0")
+check(near(placed["r3"].w, 492) and near(placed["r2"].w, 492) and near(placed["r1"].w, 492),
+      "dwindle: a window on the right grows sideways by moving the r1 | (r2 over r3) split left")
+
+msg("inner master")                                           -- master r1, stack r2 over r3
+focus("r1"); msg("resize 0.1 0")
+check(near(placed["r1"].w, 984 * 0.6 + 100) and near(placed["r2"].x, 8 + 984 * 0.6 + 100),
+      string.format("master: the master widens by 100px (%.1f)", placed["r1"].w))
+focus("r3"); msg("resize 0.1 0")
+check(near(placed["r1"].w, 984 * 0.6), "master: a stack window widens by moving the line back")
+msg("resize 0 0.1")
+check(near(placed["r3"].h, 242 + 50) and near(placed["r2"].h, 242 - 50) and near(placed["r3"].y, 8 + 242 - 50),
+      string.format("master: a stack window takes 50px more of the stack (r2 %.1f, r3 %.1f)", placed["r2"].h, placed["r3"].h))
+open("r4")
+check(near(placed["r2"].h + placed["r3"].h + placed["r4"].h, 484) and placed["r3"].h > placed["r2"].h,
+      "master: a new stack window fits in, r3 stays the biggest")
+close("r4")
+
+msg("inner center")
+focus("r1"); local cw = placed["r1"].w
+msg("resize -0.2 0")
+check(near(placed["r1"].w, cw - 200) and near(placed["r1"].x + placed["r1"].w / 2, 500),
+      string.format("center: the main window narrows by 200px and stays centered (%.1f -> %.1f)", cw, placed["r1"].w))
+msg("unlock"); close("r3"); close("r2"); close("r1")
+
+open("q1"); msg("colresize 0.5"); open("q2")
+focus("q1"); msg("resize 0.1 0")
+check(near(placed["q1"].w, 600) and near(placed["q2"].x - placed["q1"].x, 600),
+      "a window alone in its column: resize 0.1 0 widens the column to 60%")
+msg("resize -0.6 0")
+check(near(placed["q1"].w, 100), "and the column can't get narrower than 10%")
+local ok = provider.layout_msg(ctx(), "resize 0.1")
+check(type(ok) == "string", "resize with one number is an error")
+close("q2"); close("q1")
+
 local nfocus = 0
 for _, k in ipairs(log_dispatch) do if k == "focus" then nfocus = nfocus + 1 end end
 print(string.format("dispatches: %d total, %d focus", #log_dispatch, nfocus))

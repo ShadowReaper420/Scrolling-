@@ -37,6 +37,12 @@
 --   colresize <f>|+conf|-conf   set column width, or step through presets.
 --                      Columns stretch to fill spare room until resized; after
 --                      that their width is kept as set.
+--   resize <dx> <dy>   resize the active window inside its column, by
+--                      fractions of the screen (e.g. resize 0.05 0 is 5% wider).
+--                      Moves the split beside it (dwindle), the master/stack
+--                      line or stack share (master), or the main window's
+--                      width (center). With nothing to move sideways, dx
+--                      resizes the column instead.
 --   lock               lock / unlock the focused column
 --   inner next|prev|<name>     change this column's inner layout
 --                      (dwindle, center, master)
@@ -140,6 +146,20 @@ local function tree_box(n, key, b)
   if n.leaf then return (n.leaf == key) and b or nil end
   local ba, bb = split_box(b, n.side, n.ratio)
   return tree_box(n.a, key, ba) or tree_box(n.b, key, bb)
+end
+
+-- The splits above key's leaf, root first: { node, in_a, box } where box is
+-- the split's box when the whole tree fills b.
+local function tree_path(n, key, b, out)
+  out = out or {}
+  if n.leaf then return (n.leaf == key) and out or nil end
+  local ba, bb = split_box(b, n.side, n.ratio)
+  out[#out + 1] = { node = n, in_a = true, box = b }
+  if tree_path(n.a, key, ba, out) then return out end
+  out[#out].in_a = false
+  if tree_path(n.b, key, bb, out) then return out end
+  out[#out] = nil
+  return nil
 end
 
 -- Insert key by splitting the leaf of `near` (the window that was focused when
@@ -252,7 +272,8 @@ register_inner("center", function(ts, box, focus, col, nominal, keys)
   local up_step = n_up > 0 and math.min(gap, box.h / 3 / n_up) or 0
   local down_step = n_down > 0 and math.min(gap, box.h / 3 / n_down) or 0
 
-  local fw = type(cfg.center_size) == "table" and cfg.center_size[1] or cfg.center_size
+  local size = col.center_size or cfg.center_size
+  local fw = type(size) == "table" and size[1] or size
   local m = cfg.center_margin or 0
   local w = math.min(box.w * fw, box.w - 2 * m)
   local off = cfg.center_offset or { 0, 0 }
@@ -285,25 +306,41 @@ end, { on_top = true })
 -- In a wide column the master is on the left and the stack beside it; in a
 -- tall one the master is on top. The "master" message makes the focused
 -- window the master.
-register_inner("master", function(ts, box)
+-- The resize message sets col.master_ratio and per-window stack shares
+-- (col.weights, relative; 1 when unset).
+local function stack_weights(col, keys)
+  local ws, sum = {}, 0
+  for i = 2, #keys do
+    ws[i] = (col.weights and col.weights[keys[i]]) or 1
+    sum = sum + ws[i]
+  end
+  return ws, sum
+end
+
+register_inner("master", function(ts, box, _, col, _, keys)
   if #ts == 1 then
     ts[1]:place(box)
     return
   end
-  local n = #ts - 1
+  local ratio = col.master_ratio or cfg.master_ratio
+  local ws, sum = stack_weights(col, keys)
   if box.w >= box.h then
-    local mw = box.w * cfg.master_ratio
+    local mw = box.w * ratio
     ts[1]:place({ x = box.x, y = box.y, w = mw, h = box.h })
+    local y = box.y
     for i = 2, #ts do
-      local h = box.h / n
-      ts[i]:place({ x = box.x + mw, y = box.y + (i - 2) * h, w = box.w - mw, h = h })
+      local h = box.h * ws[i] / sum
+      ts[i]:place({ x = box.x + mw, y = y, w = box.w - mw, h = h })
+      y = y + h
     end
   else
-    local mh = box.h * cfg.master_ratio
+    local mh = box.h * ratio
     ts[1]:place({ x = box.x, y = box.y, w = box.w, h = mh })
+    local x = box.x
     for i = 2, #ts do
-      local w = box.w / n
-      ts[i]:place({ x = box.x + (i - 2) * w, y = box.y + mh, w = w, h = box.h - mh })
+      local w = box.w * ws[i] / sum
+      ts[i]:place({ x = x, y = box.y + mh, w = w, h = box.h - mh })
+      x = x + w
     end
   end
 end)
@@ -873,6 +910,7 @@ local function recalculate(ctx)
       local p = cfg.frame_padding
       box = { x = box.x + p, y = box.y + p, w = box.w - 2 * p, h = box.h - 2 * p }
     end
+    col.box, col.area = box, { w = a.w, h = a.h }
     local nominal = { w = col.width * a.w, h = a.h }
     local focus = index_of(c.keys, col.main_win) or index_of(c.keys, col.focus_win) or 1
     local name = INNER[col.inner] and col.inner or cfg.default_inner
@@ -1097,6 +1135,64 @@ local function layout_msg(ctx, msg)
     end
     col.width = math.max(0.1, math.min(1, col.width))
     col.fixed = true
+    return true
+
+  elseif cmd == "resize" then
+    local dx, dy = arg:match("^(%S+)%s+(%S+)$")
+    dx, dy = tonumber(dx), tonumber(dy)
+    if not dx or not dy then return "columns: resize expects <dx> <dy>, e.g. resize 0.05 0" end
+    local key = col.wins[pos_in]
+    local box, area = col.box, col.area
+    if not key or not box then return true end
+    local function ratio(r) return math.max(0.1, math.min(0.9, r)) end
+    local moved_x, moved_y = dx == 0, dy == 0
+    local name = INNER[col.inner] and col.inner or cfg.default_inner
+    if #col.wins > 1 and name == "dwindle" and col.tree then
+      -- the nearest split of each direction above the window
+      local path = tree_path(col.tree, key, box) or {}
+      for i = #path, 1, -1 do
+        local p = path[i]
+        local side = p.node.side
+        local d = side and dx or dy
+        if not (side and moved_x or (not side) and moved_y) then
+          local step = d * (side and area.w / p.box.w or area.h / p.box.h)
+          p.node.ratio = ratio(p.node.ratio + (p.in_a and step or -step))
+          if side then moved_x = true else moved_y = true end
+        end
+      end
+    elseif #col.wins > 1 and name == "master" then
+      local wide = box.w >= box.h
+      local along = wide and dx or dy          -- across the master/stack line
+      local across = wide and dy or dx         -- along the stack
+      local len = wide and box.w or box.h
+      if along ~= 0 then
+        local step = along * (wide and area.w or area.h) / len
+        local r = col.master_ratio or cfg.master_ratio
+        col.master_ratio = ratio(r + ((pos_in == 1) and step or -step))
+      end
+      local stack_moved = across == 0
+      if pos_in > 1 and #col.wins > 2 and across ~= 0 then
+        local ws, sum = stack_weights(col, col.wins)
+        local share = ws[pos_in] / sum
+        local slen = wide and box.h or box.w
+        local new = ratio(share + across * (wide and area.h or area.w) / slen)
+        col.weights = col.weights or {}
+        col.weights[key] = new * (sum - ws[pos_in]) / (1 - new)
+        stack_moved = true
+      end
+      if wide then moved_x, moved_y = true, stack_moved else moved_x, moved_y = stack_moved, true end
+    elseif #col.wins > 1 and name == "center" and dx ~= 0 then
+      local size = col.center_size or cfg.center_size
+      size = type(size) == "table" and size[1] or size
+      -- start from the width it has on screen (the margins may cap it)
+      size = math.min(size, (box.w - 2 * (cfg.center_margin or 0)) / box.w)
+      col.center_size = math.max(0.2, math.min(1, size + dx * area.w / box.w))
+      moved_x = true
+    end
+    if not moved_x then
+      col.width = math.max(0.1, math.min(1, col.width + dx))
+      col.fixed = true
+    end
     return true
 
   elseif cmd == "lock" then

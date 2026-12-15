@@ -10,6 +10,7 @@ let
 
   lua = lib.generators.mkLuaInline;
   bind = key: action: { _args = [ key (lua action) ]; };
+  repeating = key: action: { _args = [ key (lua action) { repeating = true; } ]; };
 
   layoutCfg = { frames = cfg.frames.enable; } // cfg.settings;
   tag = name: default: layoutCfg.${name} or default;
@@ -38,6 +39,10 @@ let
     (bind "${mod} + SHIFT + right" ''hl.dsp.layout("move r")'')
     (bind "${mod} + SHIFT + up" ''hl.dsp.layout("move u")'')
     (bind "${mod} + SHIFT + down" ''hl.dsp.layout("move d")'')
+    (repeating "${mod} + CTRL + ALT + left" ''hl.dsp.layout("resize -0.05 0")'')
+    (repeating "${mod} + CTRL + ALT + right" ''hl.dsp.layout("resize 0.05 0")'')
+    (repeating "${mod} + CTRL + ALT + up" ''hl.dsp.layout("resize 0 -0.05")'')
+    (repeating "${mod} + CTRL + ALT + down" ''hl.dsp.layout("resize 0 0.05")'')
   ];
 in
 {
