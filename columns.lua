@@ -17,9 +17,14 @@
 -- their windows get the tags below, and window rules colour tagged windows
 -- (the Home Manager module in nix/ adds them).
 --
--- Every window also carries a colid_<n> tag naming its column. Hyprland keeps
--- tags across config reloads, so after a reload the columns (and the lock) are
--- rebuilt from them instead of every window getting its own column.
+-- After every change the columns are saved to cfg.state_file: their order,
+-- width, inner layout, lock, and the order, splits and sizes of the windows in
+-- them. A config reload (e.g. after a rebuild) restarts this script, which
+-- reads the file back, so every window returns to where it was. The file names
+-- the Hyprland instance, so a restarted Hyprland ignores it.
+-- Every window also carries a colid_<n> tag naming its column, kept by
+-- Hyprland across reloads: without the file, the columns (and the lock) are
+-- rebuilt from those, with default sizes.
 --
 -- Layout messages (send with hl.dsp.layout("..."))
 --   focus l|r|u|d      l/r: neighbouring column, u/d: window in this column
@@ -77,6 +82,11 @@ local cfg = {
                                      -- gives them thinner borders)
   frame_padding = 8,                 -- room inside each column for its frame, px
   frame_file   = (os.getenv("XDG_RUNTIME_DIR") or "/tmp") .. "/hypr-columns.json",
+  state_file   = (os.getenv("XDG_RUNTIME_DIR") or "/tmp") .. "/hypr-columns-state.lua",
+                                     -- saved columns, read back after a config reload
+                                     -- (false: don't save)
+  instance     = os.getenv("HYPRLAND_INSTANCE_SIGNATURE") or "",
+                                     -- the state file is only used by this Hyprland instance
   tag_bg       = "col_bg",           -- windows behind the main window in an
                                      -- overlapping layout (center); a window
                                      -- rule gives them no_follow_mouse
@@ -361,6 +371,107 @@ local locked  = {}  -- workspace key -> locked column id
 local views   = {}  -- workspace key -> { vx, fcol, fleft, fwidth }
 local next_id, tick = 1, 0
 
+---------------------------------------------------------------------------
+-- Saved state (cfg.state_file), so a config reload puts windows back
+---------------------------------------------------------------------------
+
+local SAVED = { "ws", "pos", "width", "fixed", "inner", "wins", "tree",
+                "master_ratio", "weights", "center_size", "focus_win", "main_win" }
+-- From the file and not restored yet: a workspace's columns are restored the
+-- first time it is laid out after the reload.
+local saved = { cols = {}, win = {}, locked = {}, views = {} }
+
+local function serialize(v, out)
+  local t = type(v)
+  if t == "number" then
+    out[#out + 1] = (v ~= v or v == math.huge or v == -math.huge) and "0" or string.format("%.17g", v)
+  elseif t == "string" then
+    out[#out + 1] = string.format("%q", v)
+  elseif t == "boolean" then
+    out[#out + 1] = tostring(v)
+  elseif t == "table" then
+    local keys = {}
+    for k in pairs(v) do
+      if type(k) == "number" or type(k) == "string" then keys[#keys + 1] = k end
+    end
+    table.sort(keys, function(a, b)
+      if type(a) == type(b) then return a < b end
+      return type(a) == "number"
+    end)
+    out[#out + 1] = "{"
+    for _, k in ipairs(keys) do
+      out[#out + 1] = "["; serialize(k, out); out[#out + 1] = "]="
+      serialize(v[k], out); out[#out + 1] = ","
+    end
+    out[#out + 1] = "}"
+  else
+    out[#out + 1] = "nil"
+  end
+end
+
+local function read_state()
+  if not cfg.state_file then return end
+  local fh = io.open(cfg.state_file, "r")
+  if not fh then return end
+  local text = fh:read("*a")
+  fh:close()
+  local fn
+  if setfenv then
+    fn = loadstring(text)
+    if fn then setfenv(fn, {}) end
+  else
+    fn = load(text, "=state", "t", {})
+  end
+  if not fn then return end
+  local ok, st = pcall(fn)
+  if not ok or type(st) ~= "table" or st.instance ~= cfg.instance or type(st.cols) ~= "table" then
+    return
+  end
+  for cid, c in pairs(st.cols) do
+    if type(cid) == "number" and type(c) == "table" and type(c.wins) == "table" and c.ws then
+      saved.cols[cid] = c
+      for _, id in ipairs(c.wins) do saved.win[id] = cid end
+      if cid >= next_id then next_id = cid + 1 end
+    end
+  end
+  if type(st.locked) == "table" then
+    for wk, cid in pairs(st.locked) do saved.locked[wk] = cid end
+  end
+  if type(st.views) == "table" then
+    for wk, vx in pairs(st.views) do saved.views[wk] = tonumber(vx) end
+  end
+end
+read_state()
+
+local save_pending, last_saved = false, nil
+
+local function write_state()
+  save_pending = false
+  if not cfg.state_file then return end
+  local out_cols, lk, vw = {}, {}, {}
+  for cid, c in pairs(saved.cols) do out_cols[cid] = c end
+  for cid, c in pairs(cols) do
+    local s = {}
+    for _, f in ipairs(SAVED) do s[f] = c[f] end
+    out_cols[cid] = s
+  end
+  for wk, cid in pairs(saved.locked) do lk[wk] = cid end
+  for wk, cid in pairs(locked) do lk[wk] = cid end
+  for wk, vx in pairs(saved.views) do vw[wk] = vx end
+  for wk, v in pairs(views) do vw[wk] = v.vx end
+  local out = { "return " }
+  serialize({ instance = cfg.instance, cols = out_cols, locked = lk, views = vw }, out)
+  local text = table.concat(out) .. "\n"
+  if text == last_saved then return end
+  local tmp = cfg.state_file .. ".tmp"
+  local fh = io.open(tmp, "w")
+  if not fh then return end
+  fh:write(text)
+  fh:close()
+  os.rename(tmp, cfg.state_file)
+  last_saved = text
+end
+
 local function field(obj, name)
   if obj == nil then return nil end
   local ok, v = pcall(function() return obj[name] end)
@@ -381,6 +492,13 @@ local function later(fn)
     hl.timer(fn, { timeout = 1, type = "oneshot" })
   else
     fn()
+  end
+end
+
+local function schedule_save()
+  if cfg.state_file and not save_pending then
+    save_pending = true
+    later(write_state)
   end
 end
 
@@ -591,8 +709,9 @@ local function build(ctx)
     end
   end
 
-  -- New windows: back into the column their colid tag names (after a reload),
-  -- else into the locked column, else a new column after the focused one.
+  -- New windows: back into their column from before a reload (from the state
+  -- file, else their colid tag), else into the locked column, else a new
+  -- column after the focused one.
   for _, f in ipairs(fresh) do
     local dcid, onto, dir = dropped_on(f)
     if dcid then
@@ -608,9 +727,28 @@ local function build(ctx)
       touch(dcid, key)
     else
     local list = sorted_cols(wk)
-    local cid
-    local restore = tagged_col(f.tags)
-    if restore and (not cols[restore] or cols[restore].ws == wk) then
+    local cid, key
+    -- the column this window was in before a reload, from the state file
+    for _, id in ipairs(f.ids) do
+      local scid = saved.win[id]
+      local s = scid and saved.cols[scid]
+      if s and s.ws == wk and (not cols[scid] or cols[scid].from_saved) then
+        cid, key = scid, id
+        break
+      end
+    end
+    local restore = not cid and tagged_col(f.tags)
+    if cid then
+      if not cols[cid] then
+        local s = saved.cols[cid]
+        cols[cid] = { ws = wk, pos = tonumber(s.pos) or 1000 + (f.t.index or 0),
+                      width = tonumber(s.width) or cfg.col_width, fixed = s.fixed and true or nil,
+                      inner = INNER[s.inner] and s.inner or cfg.default_inner, wins = {}, seen = 0,
+                      master_ratio = tonumber(s.master_ratio), center_size = s.center_size,
+                      weights = type(s.weights) == "table" and s.weights or nil,
+                      focus_win = s.focus_win, from_saved = s }
+      end
+    elseif restore and (not cols[restore] or cols[restore].ws == wk) then
       cid = restore
       if not cols[cid] then
         cols[cid] = { ws = wk, pos = 1000 + (f.t.index or 0), width = cfg.col_width,
@@ -632,17 +770,65 @@ local function build(ctx)
       cid = new_col(wk, pos)
     end
     local c = cols[cid]
-    local key = f.ids[1] or ("anon" .. tostring(f.t.index))
-    c.hint = c.hint or {}
-    c.hint[key] = c.focus_win          -- dwindle splits the window focused before it
-    -- insert after the column's focused window
-    local at = c.focus_win and index_of(c.wins, c.focus_win)
-    table.insert(c.wins, at and at + 1 or #c.wins + 1, key)
+    key = key or f.ids[1] or ("anon" .. tostring(f.t.index))
+    if c.from_saved then
+      -- back into its saved place among the windows restored so far
+      local rank = {}
+      for i, k in ipairs(c.from_saved.wins) do rank[k] = i end
+      local r, at = rank[key] or math.huge, #c.wins + 1
+      for i, k in ipairs(c.wins) do
+        if (rank[k] or math.huge) > r then at = i; break end
+      end
+      table.insert(c.wins, at, key)
+    else
+      c.hint = c.hint or {}
+      c.hint[key] = c.focus_win          -- dwindle splits the window focused before it
+      -- insert after the column's focused window
+      local at = c.focus_win and index_of(c.wins, c.focus_win)
+      table.insert(c.wins, at and at + 1 or #c.wins + 1, key)
+    end
     for _, id in ipairs(f.ids) do win_col[id] = cid end
     per[cid] = per[cid] or {}
     table.insert(per[cid], { t = f.t, key = key })
     touch(cid, key)
     end
+  end
+
+  -- Columns restored from the state file: take the saved dwindle tree when
+  -- the same windows came back. The rest of the saved state for this
+  -- workspace is used up (its windows didn't come back).
+  for _, c in pairs(cols) do
+    local s = c.ws == wk and c.from_saved
+    if s then
+      if type(s.tree) == "table" then
+        local leaves = tree_leaves(s.tree)
+        local same = #leaves == #c.wins
+        local set = {}
+        for _, k in ipairs(c.wins) do set[k] = true end
+        for _, k in ipairs(leaves) do if not set[k] then same = false end end
+        if same then c.tree = s.tree end
+      end
+      -- touch() made the last window restored the focused one; put back the saved ones
+      if index_of(c.wins, s.focus_win) then c.focus_win = s.focus_win end
+      if index_of(c.wins, s.main_win) then c.main_win = s.main_win end
+      c.from_saved = nil
+    end
+  end
+  for scid, s in pairs(saved.cols) do
+    if s.ws == wk then saved.cols[scid] = nil end
+  end
+  for id, scid in pairs(saved.win) do
+    if not saved.cols[scid] then saved.win[id] = nil end
+  end
+  if saved.views[wk] then
+    -- where the view was scrolled to (recalculate still scrolls the focused column into view)
+    if not views[wk] then views[wk] = { vx = saved.views[wk] } end
+    saved.views[wk] = nil
+  end
+  local slock = saved.locked[wk]
+  if slock then
+    if not locked[wk] and cols[slock] and cols[slock].ws == wk then locked[wk] = slock end
+    saved.locked[wk] = nil
   end
 
   -- Drop windows that left, and columns that became empty.
@@ -1226,7 +1412,17 @@ local function layout_msg(ctx, msg)
   return "columns: unknown layout message '" .. msg .. "'"
 end
 
-hl.layout.register("columns", { recalculate = recalculate, layout_msg = layout_msg })
+hl.layout.register("columns", {
+  recalculate = function(ctx)
+    recalculate(ctx)
+    schedule_save()
+  end,
+  layout_msg = function(ctx, m)
+    local r = layout_msg(ctx, m)
+    schedule_save()
+    return r
+  end,
+})
 
 -- Mouse clicks and other focus changes: re-run the layout so the focused
 -- column (and its border colour) follows.

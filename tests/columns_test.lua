@@ -4,7 +4,15 @@
 local LAYOUT = arg[1]
 
 local WS = { id = 1, tiled_layout = "lua:columns" }
-COLUMNS_CFG = { frames = false, close_hold = 1000 }   -- most checks use exact geometry; frames get their own section
+-- Scratch files under $TMPDIR when set (the Nix build sandbox has no /tmp), else fresh /tmp names
+local function scratch(name)
+  local dir = os.getenv("TMPDIR")
+  if dir then return dir .. "/columns-test-" .. name end
+  local f = os.tmpname(); os.remove(f); return f
+end
+local STATE_FILE = scratch("state.lua")    -- never the live layout's file in $XDG_RUNTIME_DIR
+os.remove(STATE_FILE)
+COLUMNS_CFG = { frames = false, close_hold = 1000, state_file = STATE_FILE }   -- most checks use exact geometry; frames get their own section
 local MON = { name = "DP-2", x = 0, y = 0, active_workspace = WS, active_special_workspace = nil }
 local AREA = { x = 0, y = 0, w = 1000, h = 500 }
 local windows, order, placed, tags = {}, {}, {}, {}
@@ -268,6 +276,8 @@ for _, id in ipairs(order) do
 end
 check(tagged == #order, "every window carries one colid tag (" .. tagged .. "/" .. #order .. ")")
 -- simulate Hyprland re-running the config: fresh Lua state, same windows and tags
+-- (no state file here: this checks the colid tags alone)
+run_timers(); os.remove(STATE_FILE)
 provider, handlers, timers = nil, {}, {}
 dofile(LAYOUT)
 recalc(); run_timers()
@@ -457,10 +467,9 @@ close("w3"); close("w2"); close("w1")
 AREA.w, AREA.h = 1000, 500
 
 print("column frames for the overlay")
--- $TMPDIR when set (the Nix build sandbox has no /tmp), else a fresh /tmp name
-local frame_file = os.getenv("TMPDIR") and (os.getenv("TMPDIR") .. "/columns-test-frames.json")
-if not frame_file then frame_file = os.tmpname(); os.remove(frame_file) end
-COLUMNS_CFG = { frames = true, frame_padding = 8, frame_file = frame_file, close_hold = 1000 }
+local frame_file = scratch("frames.json")
+COLUMNS_CFG = { frames = true, frame_padding = 8, frame_file = frame_file, close_hold = 1000,
+                state_file = STATE_FILE }
 provider, handlers, timers = nil, {}, {}
 dofile(LAYOUT)
 open("f1"); msg("lock"); open("f2"); msg("lock")   -- column 1: f1 + f2
@@ -519,7 +528,7 @@ close("f1")
 txt = read_frames()
 check(txt ~= nil and count(txt) == 0, "closing every window on the workspace leaves no frames")
 os.remove(frame_file)
-COLUMNS_CFG = { frames = false, close_hold = 1000 }
+COLUMNS_CFG = { frames = false, close_hold = 1000, state_file = STATE_FILE }
 
 print("focus scrolls before Hyprland warps the cursor (no jumping to the other monitor)")
 open("m1"); open("m2"); open("m3")          -- three 500px columns, only two fit
@@ -704,6 +713,82 @@ check(near(placed["q1"].w, 100), "and the column can't get narrower than 10%")
 local ok = provider.layout_msg(ctx(), "resize 0.1")
 check(type(ok) == "string", "resize with one number is an error")
 close("q2"); close("q1")
+
+print("state file: a config reload puts every window back exactly")
+local function reload(extra)
+  run_timers()                                  -- the save runs from a timer
+  COLUMNS_CFG = { frames = true, frame_padding = 8, frame_file = frame_file, close_hold = 1000,
+                  state_file = STATE_FILE }
+  for k, v in pairs(extra or {}) do COLUMNS_CFG[k] = v end
+  provider, handlers, timers = nil, {}, {}
+  dofile(LAYOUT)
+  recalc(); run_timers()
+end
+local function snapshot(ids)
+  local s = {}
+  for _, id in ipairs(ids) do local b = placed[id]; s[id] = { b.x, b.y, b.w, b.h } end
+  return s
+end
+local function same(a, b)
+  for id, r in pairs(a) do
+    local q = b[id]
+    if not q then return false, id .. " missing" end
+    for i = 1, 4 do if not near(r[i], q[i]) then return false, string.format("%s: %s vs %s", id, table.concat(r, ","), table.concat(q, ",")) end end
+  end
+  return true
+end
+reload()                                        -- the frames config, with a state file
+-- column A: s1 | (s2 over s3), dwindle, resized; column B: s4 s5 s6 in master with a resized
+-- stack, locked; column C: s7 s8 in center at a fixed width
+open("s1"); msg("colresize 0.8"); msg("lock"); open("s2")
+msg("resize 0.1 0")                             -- s2 is narrower than tall now
+open("s3"); focus("s3"); msg("resize 0 -0.1"); msg("lock")
+open("s4"); msg("lock"); open("s5"); open("s6")
+msg("inner master"); focus("s6"); msg("resize 0 0.1"); msg("resize -0.05 0")
+open("s7")                                      -- joins the locked column B
+msg("movewin r")                                -- ...and leaves it for a new column C
+focus("s7"); msg("unlock"); msg("colresize 0.6")
+local fs = io.open(STATE_FILE); check(fs ~= nil, "the layout writes its state file"); if fs then fs:close() end
+focus("s5"); msg("lock")
+open("s8")                                      -- into the locked column B
+msg("movewin r")                                -- s8 joins C
+msg("inner center"); focus("s7")
+focus("s5")
+local ids = { "s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8" }
+local before = snapshot(ids)
+local lock_before = {}
+for _, id in ipairs(ids) do lock_before[id] = has(id, "col_locked") end
+-- Hyprland lists the windows in another order after the reload
+local shuffled = {}
+for i = #order, 1, -1 do shuffled[#shuffled + 1] = order[i] end
+for i, id in ipairs(shuffled) do order[i] = id end
+reload()
+local ok, why = same(before, snapshot(ids))
+check(ok, "after a reload, every window is back in the same place and size" .. (why and (" (" .. why .. ")") or ""))
+local lock_same = true
+for _, id in ipairs(ids) do if lock_before[id] ~= has(id, "col_locked") then lock_same = false end end
+check(lock_same, "the locked column is still locked")
+focus("s7"); msg("focus d")
+check(active == "s8", "the column's window order came back (focus d from s7 reaches s8)")
+open("s9")
+check(near(placed["s9"].x, placed["s5"].x) and has("s9", "col_locked"), "a new window still joins the locked column")
+close("s9")
+
+print("state file: ignored by another Hyprland instance and when it's broken")
+before = snapshot(ids)
+reload({ instance = "another-hyprland" })
+ok = same(before, snapshot(ids))
+check(not ok, "a state file from another Hyprland instance is ignored")
+check(has("s5", "col_locked") and has("s6", "col_locked"), "...and the colid tags still rebuild the columns and the lock")
+local fh = io.open(STATE_FILE, "w"); fh:write("return {{{ broken"); fh:close()
+reload()
+check(placed["s1"] ~= nil and has("s5", "col_locked"), "a broken state file is ignored")
+os.remove(STATE_FILE)
+reload({ state_file = false })
+local nf = io.open(STATE_FILE)
+check(nf == nil, "state_file = false writes nothing"); if nf then nf:close() end
+for _, id in ipairs(ids) do close(id) end
+reload()
 
 local nfocus = 0
 for _, k in ipairs(log_dispatch) do if k == "focus" then nfocus = nfocus + 1 end end
