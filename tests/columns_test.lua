@@ -702,7 +702,12 @@ focus("r1"); local cw = placed["r1"].w
 msg("resize -0.2 0")
 check(near(placed["r1"].w, cw - 200) and near(placed["r1"].x + placed["r1"].w / 2, 500),
       string.format("center: the main window narrows by 200px and stays centered (%.1f -> %.1f)", cw, placed["r1"].w))
-msg("unlock"); close("r3"); close("r2"); close("r1")
+msg("unlock"); close("r3")
+do  -- r3 had a stack share (master) and a leaf in the column's dwindle tree
+  local f = io.open(STATE_FILE); local txt = f and f:read("*a") or ""; if f then f:close() end
+  check(txt:find('"r1"') and not txt:find('"r3"'), "a closed window's leftovers (stack share, tree leaf) aren't kept or saved")
+end
+close("r2"); close("r1")
 
 open("q1"); msg("colresize 0.5"); open("q2")
 focus("q1"); msg("resize 0.1 0")

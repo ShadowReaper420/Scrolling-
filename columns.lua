@@ -100,9 +100,8 @@ for k, v in pairs(rawget(_G, "COLUMNS_CFG") or {}) do cfg[k] = v end
 -- `focus` is the index (in ts) of the column's main window: the one last
 -- focused by keyboard, click or a new window (not by focus-follows-mouse).
 -- `col` is the column's state table (for anything the layout wants to
--- remember), `nominal` is the column's box at its configured width, before it
--- is stretched to fill spare room, and `keys` are the stable ids of `ts`.
--- To add one: register_inner("name", function(ts, box, focus, col, nominal, keys) ... end, opts)
+-- remember) and `keys` are the stable ids of `ts`.
+-- To add one: register_inner("name", function(ts, box, focus, col, keys) ... end, opts)
 --   opts.on_top: raise the main window above the column's other windows (for
 --                layouts where windows overlap)
 ---------------------------------------------------------------------------
@@ -113,6 +112,11 @@ local function register_inner(name, fn, opts)
   if not INNER[name] then INNER_ORDER[#INNER_ORDER + 1] = name end
   INNER[name] = fn
   INNER_OPTS[name] = opts or {}
+end
+
+-- The inner layout a column uses (the default if its own isn't registered).
+local function inner_of(col)
+  return INNER[col.inner] and col.inner or cfg.default_inner
 end
 
 -- Dwindle tree: a binary tree per column, like Hyprland's dwindle layout.
@@ -251,7 +255,7 @@ end
 -- gives its space back to its neighbour. Each split's direction is decided
 -- when it is made and then kept, like dwindle:preserve_split, so other
 -- columns opening or closing don't rearrange windows inside this one.
-register_inner("dwindle", function(ts, box, _, col, _, keys)
+register_inner("dwindle", function(ts, box, _, col, keys)
   tree_sync(col, keys, box)
   local by = {}
   for i, k in ipairs(keys) do by[k] = ts[i] end
@@ -265,7 +269,7 @@ end)
 -- peek out above it, the rest below, each card_gap px further out, and the
 -- main window's height fills the rest. Focus another window in the column
 -- (keyboard or click) to bring it to the center.
-register_inner("center", function(ts, box, focus, col, nominal, keys)
+register_inner("center", function(ts, box, focus, col, keys)
   if #ts == 1 then
     ts[1]:place(box)
     col.cards = nil
@@ -312,12 +316,11 @@ register_inner("center", function(ts, box, focus, col, nominal, keys)
 end, { on_top = true })
 
 -- Master-stack, like Hyprland's master layout: the column's first window is
--- the master (master_ratio of the column), the others share the rest evenly.
--- In a wide column the master is on the left and the stack beside it; in a
--- tall one the master is on top. The "master" message makes the focused
--- window the master.
--- The resize message sets col.master_ratio and per-window stack shares
--- (col.weights, relative; 1 when unset).
+-- the master (master_ratio of the column), the others share the rest. In a
+-- wide column the master is on the left and the stack beside it; in a tall
+-- one the master is on top. The "master" message makes the focused window the
+-- master. The resize message sets the column's own col.master_ratio, and each
+-- stack window's share of the stack (col.weights, relative; 1 when unset).
 local function stack_weights(col, keys)
   local ws, sum = {}, 0
   for i = 2, #keys do
@@ -327,7 +330,7 @@ local function stack_weights(col, keys)
   return ws, sum
 end
 
-register_inner("master", function(ts, box, _, col, _, keys)
+register_inner("master", function(ts, box, _, col, keys)
   if #ts == 1 then
     ts[1]:place(box)
     return
@@ -366,7 +369,12 @@ end)
 local win_col = {}  -- stable id -> column id
 local boxes   = {}  -- stable id -> box it was last placed in
 local pending_focus = nil  -- window the layout just asked Hyprland to focus
-local cols    = {}  -- column id -> { ws, pos, width, inner, wins = {ids}, seen, focus_win }
+-- column id -> { ws, pos (sort key, left to right), width (fraction of the screen),
+--   fixed (resized by hand) / held (kept at its shown width when a column opened),
+--   shown (width on screen), inner, wins = {ids, in order}, seen (focus tick),
+--   focus_win, main_win, plus the inner layouts' state: tree, hint, hint_dir,
+--   master_ratio, weights, center_size, cards }
+local cols    = {}
 local locked  = {}  -- workspace key -> locked column id
 local views   = {}  -- workspace key -> { vx, fcol, fleft, fwidth }
 local next_id, tick = 1, 0
@@ -534,6 +542,20 @@ local function ws_key(ctx)
   return "?"
 end
 
+-- Column `id` on workspace wk at sort position pos, with default settings
+-- unless `from` (saved state) has its own.
+local function make_col(id, wk, pos, from)
+  from = from or {}
+  cols[id] = { ws = wk, pos = tonumber(from.pos) or pos,
+               width = tonumber(from.width) or cfg.col_width, fixed = from.fixed and true or nil,
+               inner = INNER[from.inner] and from.inner or cfg.default_inner,
+               wins = {}, seen = 0, focus_win = from.focus_win,
+               master_ratio = tonumber(from.master_ratio), center_size = from.center_size,
+               weights = type(from.weights) == "table" and from.weights or nil }
+  if id >= next_id then next_id = id + 1 end
+  return id
+end
+
 local function new_col(wk, pos)
   -- A new column doesn't squeeze the others: columns stretched to fill spare
   -- room keep the width they have on screen now.
@@ -546,9 +568,7 @@ local function new_col(wk, pos)
   end
   local id = next_id
   next_id = next_id + 1
-  cols[id] = { ws = wk, pos = pos, width = cfg.col_width, inner = cfg.default_inner,
-               wins = {}, seen = 0 }
-  return id
+  return make_col(id, wk, pos)
 end
 
 local function touch(cid, wid)
@@ -566,9 +586,14 @@ local function tags_of(w)
   local set = {}
   local t = field(w, "tags")
   if type(t) == "table" then
-    for _, v in ipairs(t) do set[tostring(v)] = true end
+    for _, v in ipairs(t) do
+      v = tostring(v)
+      if v:sub(-1) ~= "*" then set[v] = true end
+    end
   elseif type(t) == "string" then
-    for v in t:gmatch("[^%s,]+") do set[v] = true end
+    for v in t:gmatch("[^%s,]+") do
+      if v:sub(-1) ~= "*" then set[v] = true end
+    end
   end
   return set
 end
@@ -582,7 +607,7 @@ local function tagged_col(tags)
   return nil
 end
 
-local applied = {}   -- stable id -> { focus, locked, col } tags currently set
+local applied = {}   -- stable id -> { focus, locked, bg, framed, col } tags currently set
 local closing = 0                      -- close animations in progress (see close_hold)
 local ghosts = {}                      -- closed windows still animating: id -> true
 local lowered = {}                     -- center main windows kept at the bottom, by id
@@ -709,9 +734,46 @@ local function build(ctx)
     end
   end
 
-  -- New windows: back into their column from before a reload (from the state
-  -- file, else their colid tag), else into the locked column, else a new
-  -- column after the focused one.
+  -- Where a new window goes: back into its column from before a reload (from
+  -- the state file, else its colid tag), else into the locked column, else a
+  -- new column after the focused one. Returns the column and the window's key.
+  local function column_for(f)
+    for _, id in ipairs(f.ids) do
+      local scid = saved.win[id]
+      local s = scid and saved.cols[scid]
+      if s and s.ws == wk and (not cols[scid] or cols[scid].from_saved) then
+        if not cols[scid] then
+          make_col(scid, wk, 1000 + (f.t.index or 0), s)
+          cols[scid].from_saved = s
+        end
+        return scid, id
+      end
+    end
+    local tagged = tagged_col(f.tags)
+    if tagged and (not cols[tagged] or cols[tagged].ws == wk) then
+      if not cols[tagged] then make_col(tagged, wk, 1000 + (f.t.index or 0)) end
+      if f.tags[cfg.tag_locked] and not locked[wk] then locked[wk] = tagged end
+      return tagged
+    end
+    if locked[wk] and cols[locked[wk]] then return locked[wk] end
+    local list = sorted_cols(wk)
+    local pos = 1
+    if #list > 0 then
+      local fi = focused_index(list)
+      local after = cols[list[fi]].pos
+      local nxt = list[fi + 1] and cols[list[fi + 1]].pos
+      pos = nxt and (after + nxt) / 2 or after + 1
+    end
+    return new_col(wk, pos)
+  end
+
+  local function add(cid, f, key)
+    for _, id in ipairs(f.ids) do win_col[id] = cid end
+    per[cid] = per[cid] or {}
+    table.insert(per[cid], { t = f.t, key = key })
+    touch(cid, key)
+  end
+
   for _, f in ipairs(fresh) do
     local dcid, onto, dir = dropped_on(f)
     if dcid then
@@ -721,76 +783,28 @@ local function build(ctx)
       table.insert(c.wins, (dir == "above") and at or at + 1, key)
       c.hint = c.hint or {}; c.hint[key] = onto
       c.hint_dir = c.hint_dir or {}; c.hint_dir[key] = dir
-      for _, id in ipairs(f.ids) do win_col[id] = dcid end
-      per[dcid] = per[dcid] or {}
-      table.insert(per[dcid], { t = f.t, key = key })
-      touch(dcid, key)
+      add(dcid, f, key)
     else
-    local list = sorted_cols(wk)
-    local cid, key
-    -- the column this window was in before a reload, from the state file
-    for _, id in ipairs(f.ids) do
-      local scid = saved.win[id]
-      local s = scid and saved.cols[scid]
-      if s and s.ws == wk and (not cols[scid] or cols[scid].from_saved) then
-        cid, key = scid, id
-        break
+      local cid, key = column_for(f)
+      local c = cols[cid]
+      key = key or f.ids[1] or ("anon" .. tostring(f.t.index))
+      if c.from_saved then
+        -- back into its saved place among the windows restored so far
+        local rank = {}
+        for i, k in ipairs(c.from_saved.wins) do rank[k] = i end
+        local r, at = rank[key] or math.huge, #c.wins + 1
+        for i, k in ipairs(c.wins) do
+          if (rank[k] or math.huge) > r then at = i; break end
+        end
+        table.insert(c.wins, at, key)
+      else
+        c.hint = c.hint or {}
+        c.hint[key] = c.focus_win          -- dwindle splits the window focused before it
+        -- insert after the column's focused window
+        local at = c.focus_win and index_of(c.wins, c.focus_win)
+        table.insert(c.wins, at and at + 1 or #c.wins + 1, key)
       end
-    end
-    local restore = not cid and tagged_col(f.tags)
-    if cid then
-      if not cols[cid] then
-        local s = saved.cols[cid]
-        cols[cid] = { ws = wk, pos = tonumber(s.pos) or 1000 + (f.t.index or 0),
-                      width = tonumber(s.width) or cfg.col_width, fixed = s.fixed and true or nil,
-                      inner = INNER[s.inner] and s.inner or cfg.default_inner, wins = {}, seen = 0,
-                      master_ratio = tonumber(s.master_ratio), center_size = s.center_size,
-                      weights = type(s.weights) == "table" and s.weights or nil,
-                      focus_win = s.focus_win, from_saved = s }
-      end
-    elseif restore and (not cols[restore] or cols[restore].ws == wk) then
-      cid = restore
-      if not cols[cid] then
-        cols[cid] = { ws = wk, pos = 1000 + (f.t.index or 0), width = cfg.col_width,
-                      inner = cfg.default_inner, wins = {}, seen = 0 }
-        if cid >= next_id then next_id = cid + 1 end
-      end
-      if f.tags[cfg.tag_locked] and not locked[wk] then locked[wk] = cid end
-    else
-      cid = locked[wk]
-    end
-    if not (cid and cols[cid]) then
-      local pos = 1
-      if #list > 0 then
-        local fi = focused_index(list)
-        local after = cols[list[fi]].pos
-        local nxt = list[fi + 1] and cols[list[fi + 1]].pos
-        pos = nxt and (after + nxt) / 2 or after + 1
-      end
-      cid = new_col(wk, pos)
-    end
-    local c = cols[cid]
-    key = key or f.ids[1] or ("anon" .. tostring(f.t.index))
-    if c.from_saved then
-      -- back into its saved place among the windows restored so far
-      local rank = {}
-      for i, k in ipairs(c.from_saved.wins) do rank[k] = i end
-      local r, at = rank[key] or math.huge, #c.wins + 1
-      for i, k in ipairs(c.wins) do
-        if (rank[k] or math.huge) > r then at = i; break end
-      end
-      table.insert(c.wins, at, key)
-    else
-      c.hint = c.hint or {}
-      c.hint[key] = c.focus_win          -- dwindle splits the window focused before it
-      -- insert after the column's focused window
-      local at = c.focus_win and index_of(c.wins, c.focus_win)
-      table.insert(c.wins, at and at + 1 or #c.wins + 1, key)
-    end
-    for _, id in ipairs(f.ids) do win_col[id] = cid end
-    per[cid] = per[cid] or {}
-    table.insert(per[cid], { t = f.t, key = key })
-    touch(cid, key)
+      add(cid, f, key)
     end
   end
 
@@ -849,8 +863,17 @@ local function build(ctx)
       if #keep == 0 or not per[cid] then
         cols[cid] = nil
         if locked[wk] == cid then locked[wk] = nil end
-      elseif c.focus_win and not index_of(keep, c.focus_win) then
-        c.focus_win = keep[1]
+      else
+        if c.focus_win and not index_of(keep, c.focus_win) then c.focus_win = keep[1] end
+        -- per-window settings of windows that left
+        for _, k in ipairs(tree_leaves(c.tree)) do
+          if not present[k] then tree_remove(c, k) end
+        end
+        for _, name in ipairs({ "weights", "hint", "hint_dir" }) do
+          for k in pairs(c[name] or {}) do
+            if not present[k] then c[name][k] = nil end
+          end
+        end
       end
     end
   end
@@ -882,7 +905,7 @@ end
 -- Border tags (applied from a timer, outside the layout callback)
 ---------------------------------------------------------------------------
 
-local wanted  = {}   -- workspace key -> { [stable id] = { focus, locked, col } }
+local wanted  = {}   -- workspace key -> { [stable id] = { focus, locked, bg, framed, col } }
 local pending = false
 
 local function flush_tags()
@@ -1097,9 +1120,8 @@ local function recalculate(ctx)
       box = { x = box.x + p, y = box.y + p, w = box.w - 2 * p, h = box.h - 2 * p }
     end
     col.box, col.area = box, { w = a.w, h = a.h }
-    local nominal = { w = col.width * a.w, h = a.h }
     local focus = index_of(c.keys, col.main_win) or index_of(c.keys, col.focus_win) or 1
-    local name = INNER[col.inner] and col.inner or cfg.default_inner
+    local name = inner_of(col)
     local placed_ts = {}
     for j, t in ipairs(c.ts) do
       local key = c.keys[j]
@@ -1108,7 +1130,7 @@ local function recalculate(ctx)
         t:place(b)
       end }
     end
-    INNER[name](placed_ts, box, focus, col, nominal, c.keys)
+    INNER[name](placed_ts, box, focus, col, c.keys)
     col.bg = nil
     if INNER_OPTS[name].on_top and #c.ts > 1 then
       col.bg = {}
@@ -1200,6 +1222,12 @@ local function layout_msg(ctx, msg)
   local cmd, arg = msg:match("^(%S+)%s*(.*)$")
   if not cmd then return "columns: empty layout message" end
 
+  -- swap the focused column with its neighbour d (-1 left, 1 right)
+  local function swap_col(d)
+    local nb = list[fi + d]
+    if nb then col.pos, cols[nb.id].pos = cols[nb.id].pos, col.pos end
+  end
+
   -- step inside the focused column (wraps around)
   local function step_in_col(d)
     local n = #col.wins
@@ -1212,7 +1240,7 @@ local function layout_msg(ctx, msg)
 
   elseif cmd == "focus" then
     local d = (arg == "l" or arg == "u") and -1 or 1
-    local name = INNER[col.inner] and col.inner or cfg.default_inner
+    local name = inner_of(col)
     local near = (not INNER_OPTS[name].on_top) and neighbour_in_col(col, col.wins[pos_in], arg) or nil
     if near then
       touch(cur.id, near)
@@ -1254,8 +1282,7 @@ local function layout_msg(ctx, msg)
       return true
     end
     -- unlocked: move the whole column
-    local nb = list[fi + d]
-    if nb then col.pos, cols[nb.id].pos = cols[nb.id].pos, col.pos end
+    swap_col(d)
     return true
 
   elseif cmd == "movewin" then
@@ -1299,8 +1326,7 @@ local function layout_msg(ctx, msg)
     return true
 
   elseif cmd == "swapcol" then
-    local nb = list[fi + ((arg == "l") and -1 or 1)]
-    if nb then col.pos, cols[nb.id].pos = cols[nb.id].pos, col.pos end
+    swap_col((arg == "l") and -1 or 1)
     return true
 
   elseif cmd == "colresize" then
@@ -1332,7 +1358,7 @@ local function layout_msg(ctx, msg)
     if not key or not box then return true end
     local function ratio(r) return math.max(0.1, math.min(0.9, r)) end
     local moved_x, moved_y = dx == 0, dy == 0
-    local name = INNER[col.inner] and col.inner or cfg.default_inner
+    local name = inner_of(col)
     if #col.wins > 1 and name == "dwindle" and col.tree then
       -- the nearest split of each direction above the window
       local path = tree_path(col.tree, key, box) or {}
@@ -1424,8 +1450,8 @@ hl.layout.register("columns", {
   end,
 })
 
--- Mouse clicks and other focus changes: re-run the layout so the focused
--- column (and its border colour) follows.
+-- Re-export the frames when what's on screen changes without a relayout (a
+-- workspace or monitor switch, a window leaving).
 for _, ev in ipairs({ "workspace.active", "workspace.special_active", "workspace.move_to_monitor",
                      "workspace.removed", "monitor.added", "monitor.removed",
                      "window.close", "window.destroy", "window.move_to_workspace",
@@ -1445,10 +1471,12 @@ local function shader_plugin_loaded()
 end
 
 hl.on("window.close", function(w)
+  -- (a window's last box outlives it leaving the tiled windows, for a drag)
+  local id = field(w, "stable_id")
+  if id ~= nil then boxes[id] = nil end
   if (cfg.close_hold or 0) <= 0 or not hl.timer then return end
   if not shader_plugin_loaded() then return end   -- no animation to wait for
   if field(field(w, "workspace"), "tiled_layout") ~= "lua:columns" then return end
-  local id = field(w, "stable_id")
   if id ~= nil and not field(w, "floating") then ghosts[id] = true end
   closing = closing + 1
   hl.timer(function()

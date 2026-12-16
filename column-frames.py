@@ -14,6 +14,7 @@
 
 import argparse
 import json
+import math
 import os
 
 import cairo
@@ -135,10 +136,10 @@ class Frames:
                 continue
             r = max(0, min(self.radius, w / 2, h / 2))
             cr.new_sub_path()
-            cr.arc(x + w - r, y + r, r, -1.5708, 0)
-            cr.arc(x + w - r, y + h - r, r, 0, 1.5708)
-            cr.arc(x + r, y + h - r, r, 1.5708, 3.14159)
-            cr.arc(x + r, y + r, r, 3.14159, 4.71239)
+            cr.arc(x + w - r, y + r, r, -math.pi / 2, 0)
+            cr.arc(x + w - r, y + h - r, r, 0, math.pi / 2)
+            cr.arc(x + r, y + h - r, r, math.pi / 2, math.pi)
+            cr.arc(x + r, y + r, r, math.pi, 3 * math.pi / 2)
             cr.close_path()
             cr.set_source_rgba(*self.colors.get(f.get("state"), self.colors["normal"]))
             cr.stroke()
@@ -146,7 +147,8 @@ class Frames:
 
 
 def main():
-    p = argparse.ArgumentParser(description=__doc__)
+    p = argparse.ArgumentParser(
+        description="Draw frames around the columns of the scrolling++ Hyprland layout.")
     p.add_argument("--file", default=os.path.join(
         os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "hypr-columns.json"))
     p.add_argument("--width", type=float, default=2)
