@@ -223,6 +223,8 @@ in
             name = "column-frames";
             match.namespace = "^hypr-column-frames$";
             no_anim = true;
+            # above other bottom-layer surfaces, e.g. linux-wallpaperengine
+            order = -1;
           };
         };
       })
