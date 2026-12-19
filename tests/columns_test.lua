@@ -795,6 +795,22 @@ check(nf == nil, "state_file = false writes nothing"); if nf then nf:close() end
 for _, id in ipairs(ids) do close(id) end
 reload()
 
+print("closing the focused window keeps focus in its column")
+open("f1"); open("f2"); open("f3")
+active = "f2"; fire("window.active", windows["f2"]); run_timers()
+msg("movewin r")                                  -- f2 joins f3's column
+local function colid(id) for _, t in ipairs(windows[id].tags or {}) do if t:match("^colid_") then return t end end end
+check(colid("f2") == colid("f3") and colid("f1") ~= colid("f2"), "f2 and f3 share a column, f1 is beside it")
+close("f2", "f1")                                 -- Hyprland would pick f1, in the other column
+check(active == "f3", "focus goes to f3, in the same column (" .. tostring(active) .. ")")
+open("f4"); active = "f4"; fire("window.active", windows["f4"]); run_timers()
+active = "f3"; fire("window.active", windows["f3"]); run_timers()
+close("f4", "f3")                                 -- not the focused window: focus stays
+check(active == "f3", "closing an unfocused window doesn't move focus (" .. tostring(active) .. ")")
+close("f3", "f1")                                 -- alone in its column: Hyprland's pick stands
+check(active == "f1", "closing a window alone in its column leaves focus to Hyprland (" .. tostring(active) .. ")")
+close("f1")
+
 local nfocus = 0
 for _, k in ipairs(log_dispatch) do if k == "focus" then nfocus = nfocus + 1 end end
 print(string.format("dispatches: %d total, %d focus", #log_dispatch, nfocus))

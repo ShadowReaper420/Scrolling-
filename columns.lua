@@ -1470,9 +1470,36 @@ local function shader_plugin_loaded()
   return false
 end
 
+-- Hyprland doesn't ask Lua layouts where focus goes when a window closes: it
+-- takes the next window in opening order, often in another column. When the
+-- focused window closes and its column has others, focus the nearest of them.
+local last_active = nil
+local function refocus_in_column(id)
+  local col = win_col[id] and cols[win_col[id]]
+  local a = boxes[id]
+  if not col or not a then return end
+  local ax, ay = a.x + a.w / 2, a.y + a.h / 2
+  local best, bestd
+  for _, k in ipairs(col.wins) do
+    local b = boxes[k]
+    if k ~= id and b and not ghosts[k] then
+      local d = (b.x + b.w / 2 - ax) ^ 2 + (b.y + b.h / 2 - ay) ^ 2
+      if not bestd or d < bestd then best, bestd = k, d end
+    end
+  end
+  if not best then return end
+  col.focus_win, col.main_win = best, best
+  focus_window(best)
+end
+
 hl.on("window.close", function(w)
-  -- (a window's last box outlives it leaving the tiled windows, for a drag)
   local id = field(w, "stable_id")
+  if id ~= nil and id == last_active and not field(w, "floating")
+     and field(field(w, "workspace"), "tiled_layout") == "lua:columns"
+     and #ids_of(w) <= 1 then                     -- in a group, Hyprland focuses the next tab
+    refocus_in_column(id)
+  end
+  -- (a window's last box outlives it leaving the tiled windows, for a drag)
   if id ~= nil then boxes[id] = nil end
   if (cfg.close_hold or 0) <= 0 or not hl.timer then return end
   if not shader_plugin_loaded() then return end   -- no animation to wait for
@@ -1490,6 +1517,7 @@ end)
 local refresh_pending = false
 hl.on("window.active", function(w, reason)
   last_ffm = (math.floor(tonumber(reason) or 0) % 2) == 1
+  last_active = field(w, "stable_id")
   -- A center-layout main window kept at the bottom is only drawn on top while
   -- it's focused. Focus can move to a workspace whose layout won't be
   -- recalculated (another monitor), so raise it here instead of waiting.
